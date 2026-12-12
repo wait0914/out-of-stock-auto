@@ -693,10 +693,39 @@
         function normalizeDateToISO(dStr) {
             if (!dStr) return '';
             let str = String(dStr).trim().replace(/\//g, '-').replace(/\./g, '-');
-            if (str.length === 8 && !str.includes('-')) {
+            // 處理 7 碼民國年 (例如 1150805 -> 2026-08-05)
+            if (/^\d{7}$/.test(str)) {
+                const y = parseInt(str.slice(0, 3), 10) + 1911;
+                return `${y}-${str.slice(3, 5)}-${str.slice(5, 7)}`;
+            }
+            // 處理 8 碼西元年 (例如 20260805 -> 2026-08-05)
+            if (/^\d{8}$/.test(str)) {
                 return `${str.slice(0, 4)}-${str.slice(4, 6)}-${str.slice(6, 8)}`;
             }
+            // 處理帶分隔符的日期，確保月、日補零，並支援 3 碼民國年 (例如 115-8-5)
+            const parts = str.split('-');
+            if (parts.length === 3) {
+                let y = parseInt(parts[0], 10);
+                if (!isNaN(y) && y < 1000) y += 1911;
+                const m = String(parts[1]).padStart(2, '0');
+                const d = String(parts[2].slice(0, 2)).padStart(2, '0');
+                return `${y}-${m}-${d}`;
+            }
             return str;
+        }
+
+        function parseLocalDateMs(isoStr) {
+            const norm = normalizeDateToISO(isoStr);
+            const parts = norm.split('-');
+            if (parts.length === 3) {
+                const y = parseInt(parts[0], 10);
+                const m = parseInt(parts[1], 10) - 1;
+                const d = parseInt(parts[2], 10);
+                if (!isNaN(y) && !isNaN(m) && !isNaN(d)) {
+                    return new Date(y, m, d).getTime();
+                }
+            }
+            return NaN;
         }
 
         let statusHistoryList = []; 
@@ -704,19 +733,21 @@
 
         function getStatusForMaterial(warehouse, materialId, dateStr) {
             const normDate = normalizeDateToISO(dateStr);
-            if (!normDate || !warehouse || !materialId) {
+            const cleanWh = String(warehouse || '').trim();
+            const cleanMat = String(materialId || '').trim();
+            if (!normDate || !cleanWh || !cleanMat) {
                 return { status: '未處理', note: '', handler: '', inherited: false, inheritedDate: null };
             }
-            const targetTime = new Date(normDate).getTime();
+            const targetTime = parseLocalDateMs(normDate);
             if (isNaN(targetTime)) {
                 return { status: '未處理', note: '', handler: '', inherited: false, inheritedDate: null };
             }
-            const tenDaysInMs = 10 * 24 * 60 * 60 * 1000;
-            const cutoffTime = targetTime - tenDaysInMs;
+            const thirtyDaysInMs = 30 * 24 * 60 * 60 * 1000;
+            const cutoffTime = targetTime - thirtyDaysInMs;
 
             const candidates = statusHistoryList.filter(item => {
-                if (item.warehouse !== warehouse || item.materialId !== materialId) return false;
-                const itemTime = new Date(item.reportDate).getTime();
+                if (String(item.warehouse || '').trim() !== cleanWh || String(item.materialId || '').trim() !== cleanMat) return false;
+                const itemTime = parseLocalDateMs(item.reportDate);
                 return !isNaN(itemTime) && itemTime <= targetTime && itemTime >= cutoffTime;
             });
 
@@ -725,12 +756,13 @@
             }
 
             candidates.sort((a, b) => {
-                const tA = new Date(a.reportDate).getTime();
-                const tB = new Date(b.reportDate).getTime();
+                const tA = parseLocalDateMs(a.reportDate);
+                const tB = parseLocalDateMs(b.reportDate);
                 if (tA !== tB) return tB - tA;
-                const uA = new Date(a.updatedAt || 0).getTime();
-                const uB = new Date(b.updatedAt || 0).getTime();
-                return uB - uA;
+                const uA = new Date(a.updatedAt || 0).getTime() || 0;
+                const uB = new Date(b.updatedAt || 0).getTime() || 0;
+                if (uA !== uB) return uB - uA;
+                return (Number(b.id) || 0) - (Number(a.id) || 0);
             });
 
             const latest = candidates[0];
@@ -808,9 +840,6 @@
             const updatedBy = handlerInput ? handlerInput.value.trim() : '';
 
             const nowIso = new Date().toISOString();
-            const existingIdx = statusHistoryList.findIndex(
-                item => item.warehouse === warehouse && item.materialId === materialId && item.reportDate === reportDate
-            );
 
             const newRecord = {
                 reportDate,
@@ -822,11 +851,7 @@
                 updatedAt: nowIso
             };
 
-            if (existingIdx >= 0) {
-                statusHistoryList[existingIdx] = newRecord;
-            } else {
-                statusHistoryList.push(newRecord);
-            }
+            statusHistoryList.push(newRecord);
 
             if (supabaseClient) {
                 const saveBtn = document.getElementById('saveProgressBtn');
@@ -843,33 +868,16 @@
                         updated_at: nowIso
                     };
 
-                    const { data: existingRecords, error: searchErr } = await supabaseClient
-                        .from('out_of_stock_items')
-                        .select('id')
-                        .eq('warehouse', warehouse)
-                        .eq('material_id', materialId)
-                        .eq('report_date', reportDate);
+                    const { error: insertErr } = await supabaseClient
+                        .from('out_of_stock_items_2')
+                        .insert(payload);
 
-                    let dbErr = null;
-                    if (!searchErr && existingRecords && existingRecords.length > 0) {
-                        const { error } = await supabaseClient
-                            .from('out_of_stock_items')
-                            .update(payload)
-                            .eq('id', existingRecords[0].id);
-                        dbErr = error;
-                    } else {
-                        const { error } = await supabaseClient
-                            .from('out_of_stock_items')
-                            .insert(payload);
-                        dbErr = error;
-                    }
-
-                    if (dbErr) {
-                        console.error('Supabase 儲存至 out_of_stock_items 失敗:', dbErr);
-                        if (dbErr.code === '42501') {
-                            showError('⚠️ Supabase 寫入權限不足 (RLS 42501)');
+                    if (insertErr) {
+                        console.error('Supabase 寫入 out_of_stock_items_2 失敗:', insertErr);
+                        if (insertErr.code === '42501') {
+                            showError('⚠️ Supabase 寫入權限不足 (RLS 42501)。請至 Supabase 控制台為 "out_of_stock_items_2" 資料表建立允許匿名存取的 RLS Policy，或暫時停用 RLS。');
                         } else {
-                            showError(`儲存失敗: ${dbErr.message || '資料庫錯誤'}`);
+                            showError(`儲存失敗: ${insertErr.message || '資料庫錯誤'}`);
                         }
                     }
                 } catch (err) {
@@ -1049,27 +1057,7 @@
                         updateStatusBadge('success', '已同步');
                         if (detailText) detailText.textContent = `成功從 Supabase 資料庫讀取 ${dbData.length} 筆當日報表紀錄。`;
                         
-                        if (supabaseClient) {
-                            try {
-                                const { data: statusRecords, error: statusErr } = await supabaseClient
-                                    .from('out_of_stock_items')
-                                    .select('*');
-                                
-                                if (!statusErr && statusRecords) {
-                                    statusHistoryList = statusRecords.map(rec => ({
-                                        reportDate: normalizeDateToISO(rec.report_date),
-                                        warehouse: rec.warehouse,
-                                        materialId: rec.material_id,
-                                        status: rec.status,
-                                        note: rec.notes || '',
-                                        handler: rec.updated_by || '',
-                                        updatedAt: rec.updated_at || rec.created_at || ''
-                                    }));
-                                }
-                            } catch (e) {
-                                console.warn('無法獲取 out_of_stock_items 歷史進度:', e);
-                            }
-                        }
+                        await loadStatusHistory();
                         renderAllTabs();
                         return;
                     }
@@ -1100,28 +1088,7 @@
                     if (detailText) detailText.textContent = `發現檔案但無法讀取，請確認 Storage 存取權限。`;
                 }
 
-                if (supabaseClient) {
-                    try {
-                        const { data: statusRecords, error: statusErr } = await supabaseClient
-                            .from('out_of_stock_items')
-                            .select('*');
-                        
-                        if (!statusErr && statusRecords) {
-                            statusHistoryList = statusRecords.map(rec => ({
-                                reportDate: normalizeDateToISO(rec.report_date),
-                                warehouse: rec.warehouse,
-                                materialId: rec.material_id,
-                                status: rec.status,
-                                note: rec.notes || '',
-                                handler: rec.updated_by || '',
-                                updatedAt: rec.updated_at || rec.created_at || ''
-                            }));
-                        }
-                    } catch (e) {
-                        console.warn('無法獲取 out_of_stock_items 歷史進度:', e);
-                    }
-                }
-
+                await loadStatusHistory();
                 renderAllTabs();
 
                 if (tab1Data.length === 0 && tab2Data.length === 0 && tab3Data.length === 0) {
@@ -1132,6 +1099,35 @@
                 console.error(err);
                 updateStatusBadge('warning', '擷取失敗');
                 if (detailText) detailText.textContent = `連線 Supabase 發生錯誤: ${err.message || '請確認網路與連線狀態'}`;
+            }
+        }
+
+        async function loadStatusHistory() {
+            if (!supabaseClient) return;
+            try {
+                // 改用降冪排序並提高筆數上限，避免超過 1000 筆後抓不到最新修改的進度紀錄
+                const { data: statusRecords, error: statusErr } = await supabaseClient
+                    .from('out_of_stock_items_2')
+                    .select('*')
+                    .order('updated_at', { ascending: false })
+                    .limit(5000);
+                
+                if (!statusErr && statusRecords) {
+                    statusHistoryList = statusRecords.map(rec => ({
+                        id: rec.id,
+                        reportDate: normalizeDateToISO(rec.report_date),
+                        warehouse: String(rec.warehouse || '').trim(),
+                        materialId: String(rec.material_id || '').trim(),
+                        status: rec.status,
+                        note: rec.notes || '',
+                        handler: rec.updated_by || '',
+                        updatedAt: rec.updated_at || rec.created_at || ''
+                    }));
+                } else if (statusErr) {
+                    console.warn('查詢 out_of_stock_items_2 失敗:', statusErr);
+                }
+            } catch (e) {
+                console.warn('無法獲取 out_of_stock_items_2 歷史進度:', e);
             }
         }
 
@@ -2075,7 +2071,7 @@
 
             if (!dept || !name) {
                 document.getElementById('loginErrorMsg').textContent = '請選擇服務單位並輸入您的姓名！';
-                errorBox.classList.remove('hidden');
+                errorBox.classList.add('hidden');
                 return;
             }
 
